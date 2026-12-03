@@ -1,0 +1,4 @@
+module DiktatorSpeechBridge {
+    header "DiktatorSpeechBridge.h"
+    export *
+}

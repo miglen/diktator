@@ -1,0 +1,62 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: macos-15
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v7.0.1
+
+      - name: Install .NET 11
+        uses: actions/setup-dotnet@v6.1.0
+        with:
+          dotnet-version: '11.0.x'
+
+      - name: Build macOS app
+        run: |
+          ./macos/scripts/build.sh
+          ./macos/scripts/package.sh
+
+      - name: Build Windows app
+        run: ./windows/scripts/package.sh
+
+      - name: Verify release archives
+        run: |
+          mkdir -p releases
+          cp macos/dist/Diktator-macOS-arm64.zip releases/
+          cp windows/dist/Diktator-Windows-x64.zip releases/
+          cd releases
+          shasum -a 256 Diktator-macOS-arm64.zip Diktator-Windows-x64.zip > SHA256SUMS
+          shasum -a 256 -c SHA256SUMS
+
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cat > releases/NOTES.md <<'EOF'
+          Download the ZIP for your operating system and follow the README. Diktator downloads a speech model only when you choose one; transcription then runs locally.
+
+          Изтеглете ZIP файла за вашата операционна система и следвайте инструкциите в README. Diktator изтегля модел само когато го изберете; след това транскрибирането работи локално.
+          EOF
+          assets=(
+            releases/Diktator-macOS-arm64.zip
+            releases/Diktator-Windows-x64.zip
+            releases/SHA256SUMS
+          )
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" "${assets[@]}" --clobber --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create "$GITHUB_REF_NAME" "${assets[@]}" \
+              --verify-tag \
+              --title "Diktator $GITHUB_REF_NAME" \
+              --notes-file releases/NOTES.md \
+              --repo "$GITHUB_REPOSITORY"
+          fi

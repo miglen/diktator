@@ -1,0 +1,14 @@
+.DS_Store
+.idea/
+.vscode/
+**/build/
+**/dist/
+**/vendor/
+**/bin/
+**/obj/
+releases/
+*.gguf
+*.download
+*.tmp
+*.pdb
+*.icns
