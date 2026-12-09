@@ -51,6 +51,7 @@ enum CaptureMode: Equatable {
     case dictation
     case note
     case file
+    case meeting
 }
 
 struct TranscriptItem: Identifiable, Codable, Hashable {

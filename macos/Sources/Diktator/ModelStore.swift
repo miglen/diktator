@@ -10,6 +10,13 @@ struct ModelSpecification {
 }
 
 enum ModelStore {
+    static let diarizationSpecification = ModelSpecification(
+        sourceURL: URL(string: "https://huggingface.co/nvidia/Nemotron-3-Diarization/resolve/52a432672732425e4c19765b9fec9b5810e6f4ba/Nemotron-3-Diarization.q8_0.gguf")!,
+        filename: "Nemotron-3-Diarization.q8_0.gguf",
+        expectedSize: 107_012_128,
+        expectedSHA256: "08456d9e22cd9a323c0364d98375f3746d6e68507ebb705cd46438c534c7a3a1"
+    )
+
     static func specification(for model: SpeechModel) -> ModelSpecification {
         switch model {
         case .nemotron:
@@ -40,12 +47,29 @@ enum ModelStore {
     }
 
     static func isInstalled(_ model: SpeechModel) -> Bool {
-        guard let values = try? modelURL(for: model).resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+        isInstalled(at: modelURL(for: model), size: specification(for: model).expectedSize)
+    }
+
+    static var diarizationModelURL: URL {
+        if let path = ProcessInfo.processInfo.environment["DIKTATOR_DIARIZATION_MODEL_PATH"], !path.isEmpty {
+            return URL(fileURLWithPath: path).standardizedFileURL
+        }
+        return LocalData.directory
+            .appendingPathComponent("Models", isDirectory: true)
+            .appendingPathComponent(diarizationSpecification.filename)
+    }
+
+    static var isDiarizationInstalled: Bool {
+        isInstalled(at: diarizationModelURL, size: diarizationSpecification.expectedSize)
+    }
+
+    private static func isInstalled(at url: URL, size expectedSize: Int64) -> Bool {
+        guard let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
               values.isRegularFile == true,
               let size = values.fileSize else {
             return false
         }
-        return Int64(size) == specification(for: model).expectedSize
+        return Int64(size) == expectedSize
     }
 
     // Keep the original API available to existing local test harnesses.
@@ -82,8 +106,8 @@ private enum ModelDownloadError: LocalizedError {
 }
 
 final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
-    private let model: SpeechModel
     private let specification: ModelSpecification
+    private let destination: URL
     private let verificationQueue = DispatchQueue(label: "Diktator.ModelVerification", qos: .utility)
     private var session: URLSession?
     private var task: URLSessionDownloadTask?
@@ -92,8 +116,14 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
     private var completionCallback: ((Result<URL, Error>) -> Void)?
 
     init(model: SpeechModel = .nemotron) {
-        self.model = model
         self.specification = ModelStore.specification(for: model)
+        self.destination = ModelStore.modelURL(for: model)
+        super.init()
+    }
+
+    fileprivate init(diarizationModel: Void) {
+        self.specification = ModelStore.diarizationSpecification
+        self.destination = ModelStore.diarizationModelURL
         super.init()
     }
 
@@ -170,7 +200,6 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
             return
         }
 
-        let destination = ModelStore.modelURL(for: model)
         let directory = destination.deletingLastPathComponent()
         let staged = directory.appendingPathComponent(".\(destination.lastPathComponent).\(id.uuidString).download")
 
@@ -210,8 +239,8 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
                     self.finish(.failure(error))
                 case .success:
                     do {
-                        try Self.installVerifiedFile(at: staged, to: destination)
-                        self.finish(.success(destination))
+                        try Self.installVerifiedFile(at: staged, to: self.destination)
+                        self.finish(.success(self.destination))
                     } catch {
                         try? FileManager.default.removeItem(at: staged)
                         self.finish(.failure(error))
@@ -258,5 +287,18 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
         guard result == 0 else {
             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
+    }
+}
+
+final class DiarizationModelDownloader {
+    private let downloader = ModelDownloader(diarizationModel: ())
+
+    func start(progress: @escaping (Double) -> Void,
+               completion: @escaping (Result<URL, Error>) -> Void) {
+        downloader.start(progress: progress, completion: completion)
+    }
+
+    func cancel() {
+        downloader.cancel()
     }
 }

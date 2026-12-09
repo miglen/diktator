@@ -21,5 +21,7 @@ swiftc -O -swift-version 5 -parse-as-library \
     -Xlinker -rpath -Xlinker "$sdk_dir/lib" \
     -o "$project_dir/build/SmokeFile"
 
+arguments=("$1" "$2" "$3" "${4:-nemotron}")
+if [[ $# -ge 5 ]]; then arguments+=("$5"); fi
 DYLD_LIBRARY_PATH="$sdk_dir/lib" sandbox-exec -p '(version 1) (allow default) (deny network*)' \
-    "$project_dir/build/SmokeFile" "$1" "$2" "$3" "${4:-nemotron}"
+    "$project_dir/build/SmokeFile" "${arguments[@]}"

@@ -3,7 +3,7 @@ using System.Text.Json;
 
 namespace DiktatorWindows;
 
-internal enum SpeechModel { Nemotron, Parakeet }
+internal enum SpeechModel { Nemotron, Parakeet, Diarization }
 
 internal sealed record ModelSpec(
     SpeechModel Kind, string DisplayName, string Repository, string Revision,
@@ -33,7 +33,19 @@ internal static class ModelCatalog
         "parakeet-tdt-0.6b-v3.q8_0.gguf", 713_975_456,
         "e3880d0aaaaf2c308ea2c35016b2b895c423eb3fda924c1b463d1c19b7f4d32e", false);
 
-    public static ModelSpec Get(SpeechModel model) => model == SpeechModel.Nemotron ? Nemotron : Parakeet;
+    public static readonly ModelSpec Diarization = new(
+        SpeechModel.Diarization, "Nemotron 3 Diarization · speakers", "nvidia/Nemotron-3-Diarization",
+        "52a432672732425e4c19765b9fec9b5810e6f4ba",
+        "Nemotron-3-Diarization.q8_0.gguf", 107_012_128,
+        "08456d9e22cd9a323c0364d98375f3746d6e68507ebb705cd46438c534c7a3a1", false);
+
+    public static ModelSpec Get(SpeechModel model) => model switch
+    {
+        SpeechModel.Nemotron => Nemotron,
+        SpeechModel.Parakeet => Parakeet,
+        SpeechModel.Diarization => Diarization,
+        _ => throw new ArgumentOutOfRangeException(nameof(model))
+    };
 }
 
 internal sealed record TranscriptItem(

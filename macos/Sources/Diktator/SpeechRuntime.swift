@@ -2,10 +2,26 @@ import AVFoundation
 import Foundation
 import DiktatorSpeechBridge
 
+struct SpeechWord {
+    let text: String
+    let speakerTag: Int // 1-based; 0 means untagged.
+    let startTimeMs: Int32
+    let endTimeMs: Int32
+}
+
 struct SpeechEvent {
     let text: String
     let isFinal: Bool
     let detectedLanguageCode: String?
+    let words: [SpeechWord]
+
+    init(text: String, isFinal: Bool, detectedLanguageCode: String?,
+         words: [SpeechWord] = []) {
+        self.text = text
+        self.isFinal = isFinal
+        self.detectedLanguageCode = detectedLanguageCode
+        self.words = words
+    }
 }
 
 private struct SpeechFailure: LocalizedError {
@@ -18,11 +34,21 @@ private final class SpeechBridge {
     private let handle: OpaquePointer
     let model: SpeechModel
 
-    init(modelURL: URL, model: SpeechModel, language: SpeechLanguage) throws {
+    init(modelURL: URL, model: SpeechModel, language: SpeechLanguage,
+         diarizationURL: URL? = nil) throws {
         self.model = model
         guard let value = modelURL.path.withCString({ path in
             language.rawValue.withCString { code in
-                model == .parakeet ? ls_engine_create_batch(path, code) : ls_engine_create(path, code)
+                if let diarizationURL {
+                    return diarizationURL.path.withCString { diarizationPath in
+                        model == .parakeet
+                            ? ls_engine_create_batch_with_diarization(path, code, diarizationPath)
+                            : ls_engine_create_with_diarization(path, code, diarizationPath)
+                    }
+                }
+                return model == .parakeet
+                    ? ls_engine_create_batch(path, code)
+                    : ls_engine_create(path, code)
             }
         }) else {
             throw SpeechFailure(message: String(cString: ls_last_error()))
@@ -46,17 +72,21 @@ private final class SpeechBridge {
     func recognize(_ samples: [Float], sampleRate: Int32) throws -> SpeechEvent {
         var text: UnsafeMutablePointer<CChar>?
         var languageCode: UnsafeMutablePointer<CChar>?
+        var nativeWords: UnsafeMutablePointer<ls_word>?
+        var wordCount = 0
         let result = samples.withUnsafeBufferPointer {
-            ls_engine_recognize_batch(handle, $0.baseAddress, $0.count, sampleRate,
-                                      &text, &languageCode)
+            ls_engine_recognize_batch_with_words(handle, $0.baseAddress, $0.count, sampleRate,
+                                                 &text, &languageCode, &nativeWords, &wordCount)
         }
-        guard result == 0 else { throw SpeechFailure(message: String(cString: ls_last_error())) }
         defer {
             if let text { ls_string_free(text) }
             if let languageCode { ls_string_free(languageCode) }
+            ls_words_free(nativeWords, wordCount)
         }
+        guard result == 0 else { throw SpeechFailure(message: String(cString: ls_last_error())) }
         return SpeechEvent(text: text.map { String(cString: $0) } ?? "", isFinal: true,
-                           detectedLanguageCode: languageCode.map { String(cString: $0) })
+                           detectedLanguageCode: languageCode.map { String(cString: $0) },
+                           words: Self.copyWords(nativeWords, count: wordCount))
     }
 
     func finish() throws -> [SpeechEvent] {
@@ -71,16 +101,35 @@ private final class SpeechBridge {
         while true {
             var value: UnsafeMutablePointer<CChar>?
             var languageCode: UnsafeMutablePointer<CChar>?
+            var nativeWords: UnsafeMutablePointer<ls_word>?
+            var wordCount = 0
             var final: Int32 = 0
-            let result = ls_engine_next_with_language(handle, &value, &final, &languageCode)
+            let result = ls_engine_next_with_words(handle, &value, &final, &languageCode,
+                                                   &nativeWords, &wordCount)
+            defer {
+                if let value { ls_string_free(value) }
+                if let languageCode { ls_string_free(languageCode) }
+                ls_words_free(nativeWords, wordCount)
+            }
             if result == 0 { return events }
             guard result > 0 else { throw SpeechFailure(message: String(cString: ls_last_error())) }
             if let value {
                 events.append(SpeechEvent(text: String(cString: value), isFinal: final != 0,
-                                          detectedLanguageCode: languageCode.map { String(cString: $0) }))
-                ls_string_free(value)
+                                          detectedLanguageCode: languageCode.map { String(cString: $0) },
+                                          words: Self.copyWords(nativeWords, count: wordCount)))
             }
-            if let languageCode { ls_string_free(languageCode) }
+        }
+    }
+
+    private static func copyWords(_ native: UnsafeMutablePointer<ls_word>?,
+                                  count: Int) -> [SpeechWord] {
+        guard let native, count > 0 else { return [] }
+        return (0..<count).map { index in
+            let word = native[index]
+            return SpeechWord(text: word.text.map { String(cString: $0) } ?? "",
+                              speakerTag: Int(word.speaker_tag),
+                              startTimeMs: word.start_time_ms,
+                              endTimeMs: word.end_time_ms)
         }
     }
 
@@ -252,6 +301,7 @@ final class SpeechRuntime {
     private var bridge: SpeechBridge? // queue only
     private var loadedModelURL: URL? // queue only
     private var loadedModel: SpeechModel? // queue only
+    private var loadedDiarizationURL: URL? // queue only
     private var batchSegmenter: SpeechSegmenter? // queue only
     private var activeMicrophoneID: UUID? // queue only
     private var capture: MicrophoneCapture? // main thread only
@@ -270,6 +320,7 @@ final class SpeechRuntime {
             bridge = nil
             loadedModelURL = nil
             loadedModel = nil
+            loadedDiarizationURL = nil
         }
     }
 
@@ -287,8 +338,10 @@ final class SpeechRuntime {
     }
 
     private func recognizer(modelURL: URL, model: SpeechModel,
-                            language: SpeechLanguage) throws -> SpeechBridge {
-        if let bridge, loadedModelURL == modelURL, loadedModel == model {
+                            language: SpeechLanguage,
+                            diarizationURL: URL? = nil) throws -> SpeechBridge {
+        if let bridge, loadedModelURL == modelURL, loadedModel == model,
+           loadedDiarizationURL == diarizationURL {
             try bridge.reset(language: language)
             return bridge
         }
@@ -296,10 +349,13 @@ final class SpeechRuntime {
         bridge = nil
         loadedModelURL = nil
         loadedModel = nil
-        let created = try SpeechBridge(modelURL: modelURL, model: model, language: language)
+        loadedDiarizationURL = nil
+        let created = try SpeechBridge(modelURL: modelURL, model: model,
+                                       language: language, diarizationURL: diarizationURL)
         bridge = created
         loadedModelURL = modelURL
         loadedModel = model
+        loadedDiarizationURL = diarizationURL
         return created
     }
 
@@ -412,6 +468,7 @@ final class SpeechRuntime {
         modelURL: URL,
         model: SpeechModel,
         language: SpeechLanguage,
+        diarizationURL: URL? = nil,
         onEvent: @escaping (SpeechEvent) -> Void,
         onProgress: @escaping (Double) -> Void,
         onFinished: @escaping (Result<Void, Error>) -> Void
@@ -422,7 +479,8 @@ final class SpeechRuntime {
                 self.activeMicrophoneID = nil
                 self.batchSegmenter = nil
                 let recognizer = try self.recognizer(modelURL: modelURL, model: model,
-                                                     language: language)
+                                                     language: language,
+                                                     diarizationURL: diarizationURL)
                 try self.checkNotShuttingDown()
                 let segmenter = model == .parakeet ? SpeechSegmenter() : nil
                 let file = try AVAudioFile(forReading: fileURL)
