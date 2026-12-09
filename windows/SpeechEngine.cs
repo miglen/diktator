@@ -2,7 +2,9 @@ using System.Runtime.InteropServices;
 
 namespace DiktatorWindows;
 
-internal sealed record SpeechResult(string Text, string Language, bool Final);
+internal sealed record SpeakerTurn(int Speaker, string Text);
+internal sealed record SpeechResult(string Text, string Language, bool Final,
+    IReadOnlyList<SpeakerTurn>? SpeakerTurns = null);
 
 internal static class LanguageDetector
 {
@@ -26,16 +28,20 @@ internal sealed unsafe class SpeechEngine : IDisposable
     private readonly object _gate = new();
     private nint _recognizer;
     private SpeechModel? _loadedModel;
+    private bool _loadedDiarization;
     private bool _disposed;
 
-    public SpeechResult Recognize(ModelSpec model, float[] samples, int sampleRate)
+    public SpeechResult Recognize(ModelSpec model, float[] samples, int sampleRate,
+        bool speakerTags = false)
     {
         if (samples.Length == 0) return new SpeechResult("", "Automatic", true);
         lock (_gate)
         {
-            EnsureModel(model);
+            EnsureModel(model, speakerTags);
             using Utf8String language = new("auto");
             Native.RecognitionOptions options = Native.NewOptions(language.Pointer, interim: false);
+            options.SpeakerDiarization = speakerTags ? (byte)1 : (byte)0;
+            options.WordTimeOffsets = speakerTags ? (byte)1 : (byte)0;
             nint result = 0;
             fixed (float* audio = samples)
             {
@@ -47,48 +53,62 @@ internal sealed unsafe class SpeechEngine : IDisposable
         }
     }
 
-    public StreamSession StartStream(ModelSpec model)
+    public StreamSession StartStream(ModelSpec model, bool speakerTags = false)
     {
         if (!model.Streams) throw new InvalidOperationException("Parakeet uses completed utterances.");
         lock (_gate)
         {
-            EnsureModel(model);
+            EnsureModel(model, speakerTags);
             using Utf8String language = new("auto");
             Native.RecognitionOptions options = Native.NewOptions(language.Pointer, interim: true);
+            options.SpeakerDiarization = speakerTags ? (byte)1 : (byte)0;
+            options.WordTimeOffsets = speakerTags ? (byte)1 : (byte)0;
             nint stream = 0;
             Native.Check(Native.StreamStart(_recognizer, &options, &stream));
             return new StreamSession(this, stream);
         }
     }
 
-    private void EnsureModel(ModelSpec model)
+    private void EnsureModel(ModelSpec model, bool speakerTags)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
-        if (_recognizer != 0 && _loadedModel == model.Kind) return;
+        if (speakerTags && !ModelCatalog.Diarization.IsInstalled)
+            throw new FileNotFoundException("Download the speaker model first.", ModelCatalog.Diarization.Path);
+        if (_recognizer != 0 && _loadedModel == model.Kind && _loadedDiarization == speakerTags) return;
         if (_recognizer != 0)
         {
             Native.Destroy(_recognizer);
             _recognizer = 0;
             _loadedModel = null;
+            _loadedDiarization = false;
         }
         if (!model.IsInstalled) throw new FileNotFoundException("Download the selected model first.", model.Path);
 
         using Utf8String path = new(model.Path);
+        using Utf8String? diarPath = speakerTags ? new Utf8String(ModelCatalog.Diarization.Path) : null;
         Native.BackendConfig backend = new() { Size = (nuint)sizeof(Native.BackendConfig), Gpu = -1 };
         Native.ModelConfig source = new() { Size = (nuint)sizeof(Native.ModelConfig), Path = path.Pointer };
         Native.EndpointingConfig endpointing = new()
         {
             Size = (nuint)sizeof(Native.EndpointingConfig), Enable = model.Streams ? (byte)1 : (byte)0
         };
+        Native.DiarConfig diar = new()
+        {
+            Size = (nuint)sizeof(Native.DiarConfig),
+            ModelPath = diarPath?.Pointer ?? 0,
+            LeftContextFrames = -1
+        };
         Native.RecognizerConfig config = new()
         {
             Size = (nuint)sizeof(Native.RecognizerConfig),
-            Backend = (nint)(&backend), Model = (nint)(&source), Endpointing = (nint)(&endpointing)
+            Backend = (nint)(&backend), Model = (nint)(&source), Endpointing = (nint)(&endpointing),
+            Diar = speakerTags ? (nint)(&diar) : 0
         };
         nint created = 0;
         Native.Check(Native.Create(&config, &created));
         _recognizer = created;
         _loadedModel = model.Kind;
+        _loadedDiarization = speakerTags;
     }
 
     private static SpeechResult ReadResult(nint result, bool fallbackFinal)
@@ -100,7 +120,46 @@ internal sealed unsafe class SpeechEngine : IDisposable
         if (Native.ResultLanguageCount(result, 0) != 0)
             nativeLanguage = Marshal.PtrToStringUTF8(Native.ResultLanguageCode(result, 0, 0));
         return new SpeechResult(text, LanguageDetector.Normalize(nativeLanguage, text),
-            fallbackFinal || Native.ResultIsFinal(result) != 0);
+            fallbackFinal || Native.ResultIsFinal(result) != 0, ReadSpeakerTurns(result, text));
+    }
+
+    private static IReadOnlyList<SpeakerTurn>? ReadSpeakerTurns(nint result, string transcript)
+    {
+        nuint count = Native.ResultWordCount(result, 0);
+        if (count == 0) return null;
+        List<(int Speaker, string Word)> words = [];
+        for (nuint index = 0; index < count; index++)
+        {
+            string word = Marshal.PtrToStringUTF8(Native.ResultWordText(result, 0, index)) ?? "";
+            if (word.Length != 0) words.Add((Native.ResultWordSpeakerTag(result, 0, index), word));
+        }
+        if (!words.Any(word => word.Speaker > 0)) return null;
+        if (words.All(word => word.Speaker == words[0].Speaker))
+            return [new SpeakerTurn(words[0].Speaker, transcript)];
+
+        List<SpeakerTurn> turns = [];
+        int currentSpeaker = words[0].Speaker;
+        List<string> currentWords = [];
+        foreach (var word in words)
+        {
+            if (word.Speaker != currentSpeaker && currentWords.Count != 0)
+            {
+                turns.Add(new SpeakerTurn(currentSpeaker, JoinWords(currentWords)));
+                currentWords.Clear();
+                currentSpeaker = word.Speaker;
+            }
+            currentWords.Add(word.Word);
+        }
+        if (currentWords.Count != 0) turns.Add(new SpeakerTurn(currentSpeaker, JoinWords(currentWords)));
+        return turns;
+    }
+
+    private static string JoinWords(IEnumerable<string> words)
+    {
+        string text = string.Join(" ", words).Trim();
+        foreach (string mark in new[] { ".", ",", "!", "?", ":", ";" })
+            text = text.Replace(" " + mark, mark, StringComparison.Ordinal);
+        return text;
     }
 
     public void Dispose()
@@ -192,6 +251,13 @@ internal static unsafe class Native
     { public nuint Size; public nint Path; public nint Name; }
     [StructLayout(LayoutKind.Sequential)] internal struct EndpointingConfig
     { public nuint Size; public byte Enable, VadBased; public int StopHistoryEouMs; }
+    [StructLayout(LayoutKind.Sequential)] internal struct DiarConfig
+    {
+        public nuint Size;
+        public nint ModelPath;
+        public int ChunkFrames, RightContextFrames, LeftContextFrames;
+        public int FifoFrames, SpeakerCacheFrames, UpdatePeriodFrames;
+    }
     [StructLayout(LayoutKind.Sequential)] internal struct RecognizerConfig
     {
         public nuint Size;
@@ -246,6 +312,12 @@ internal static unsafe class Native
     internal static extern nuint ResultAlternativeCount(nint result);
     [DllImport(Dll, EntryPoint = "nemo_speech_asr_result_transcript", CallingConvention = CallingConvention.Cdecl)]
     internal static extern nint ResultTranscript(nint result, nuint alternative);
+    [DllImport(Dll, EntryPoint = "nemo_speech_asr_result_word_count", CallingConvention = CallingConvention.Cdecl)]
+    internal static extern nuint ResultWordCount(nint result, nuint alternative);
+    [DllImport(Dll, EntryPoint = "nemo_speech_asr_result_word_text", CallingConvention = CallingConvention.Cdecl)]
+    internal static extern nint ResultWordText(nint result, nuint alternative, nuint index);
+    [DllImport(Dll, EntryPoint = "nemo_speech_asr_result_word_speaker_tag", CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int ResultWordSpeakerTag(nint result, nuint alternative, nuint index);
     [DllImport(Dll, EntryPoint = "nemo_speech_asr_result_is_final", CallingConvention = CallingConvention.Cdecl)]
     internal static extern byte ResultIsFinal(nint result);
     [DllImport(Dll, EntryPoint = "nemo_speech_asr_result_language_count", CallingConvention = CallingConvention.Cdecl)]

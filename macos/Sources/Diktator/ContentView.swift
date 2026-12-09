@@ -44,7 +44,7 @@ struct ContentView: View {
                 .pickerStyle(.menu)
                 .frame(width: 175)
                 .help("Speech model used for the next recording")
-                .disabled(model.isRecording || model.isDownloading)
+                .disabled(model.isRecording || model.isDownloading || model.isDownloadingDiarization)
             }
             ToolbarItem(placement: .automatic) {
                 Picker("Language", selection: $model.language) {
@@ -57,7 +57,7 @@ struct ContentView: View {
                 .help(model.selectedModel == .parakeet
                     ? "Parakeet detects the spoken language automatically"
                     : "Detect language automatically or choose a language for the next recording")
-                .disabled(model.isRecording || model.isDownloading || model.selectedModel == .parakeet)
+                .disabled(model.isRecording || model.isDownloading || model.isDownloadingDiarization || model.selectedModel == .parakeet)
             }
             ToolbarItem(placement: .primaryAction) {
                 Button {
@@ -65,7 +65,7 @@ struct ContentView: View {
                 } label: {
                     Label("Transcribe file", systemImage: "square.and.arrow.down")
                 }
-                .disabled(!model.modelReady || model.isDownloading || model.isRecording)
+                .disabled(!model.modelReady || model.isDownloading || model.isDownloadingDiarization || model.isRecording)
                 .help("Transcribe an audio file stored on this Mac")
             }
         }
@@ -133,7 +133,7 @@ struct ContentView: View {
                     search.isEmpty ? "No transcripts yet" : "No matches",
                     systemImage: search.isEmpty ? "text.bubble" : "magnifyingglass",
                     description: Text(search.isEmpty
-                        ? "Dictation, notes, and files will appear here."
+                        ? "Dictation, meeting notes, voice notes, and files will appear here."
                         : "Try another word or language.")
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -217,7 +217,7 @@ struct ContentView: View {
             VStack(alignment: .leading, spacing: 9) {
                 Text("Words, without the cloud.")
                     .font(.system(size: 30, weight: .semibold, design: .rounded))
-                Text("Dictate into any app, make a voice note, or transcribe a file. Compare Nemotron and Parakeet locally in English or Bulgarian.")
+                Text("Dictate into any app, capture a meeting, make a voice note, or transcribe a file. Compare Nemotron and Parakeet locally in English or Bulgarian.")
                     .font(.body)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -253,6 +253,17 @@ struct ContentView: View {
                     isActive: model.isRecording && model.activeMode == .note,
                     action: model.toggleNote
                 )
+
+                actionCard(
+                    title: "Meeting notes",
+                    subtitle: "Record microphone and computer audio. A labeled transcript appears after you stop.",
+                    icon: "person.2.wave.2",
+                    buttonTitle: model.isRecording && model.activeMode == .meeting
+                        ? (model.isMeetingProcessing ? "Transcribing…" : "Stop meeting") : "Start meeting",
+                    isPrimary: false,
+                    isActive: model.isRecording && model.activeMode == .meeting,
+                    action: model.toggleMeeting
+                )
             }
 
             if model.isRecording {
@@ -265,11 +276,39 @@ struct ContentView: View {
                 } label: {
                     Label("Transcribe an audio file", systemImage: "doc.badge.plus")
                 }
-                .disabled(!model.modelReady || model.isDownloading || model.isRecording)
+                .disabled(!model.modelReady || model.isDownloading || model.isDownloadingDiarization || model.isRecording)
             }
 
             shortcutSettings
+            speakerSettings
         }
+    }
+
+    private var speakerSettings: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Label("Speaker labels for meetings", systemImage: "person.2")
+                .font(.subheadline.weight(.medium))
+            Text("Optional 107 MB offline model. With Nemotron, computer audio can show estimated Speaker 1, Speaker 2, and so on. Parakeet cannot keep speaker numbers stable across utterances.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            if model.diarizationReady {
+                Label("Speaker model ready", systemImage: "checkmark.circle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.green)
+            } else if model.isDownloadingDiarization {
+                ProgressView(value: min(1, max(0, model.diarizationDownloadFraction)))
+                Text("Downloading speaker model · \(Int(min(1, max(0, model.diarizationDownloadFraction)) * 100))%")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else {
+                Button("Download speaker model") { model.downloadDiarizationModel() }
+                    .disabled(model.isRecording || model.isDownloading)
+            }
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 12))
     }
 
     private var shortcutSettings: some View {
@@ -305,6 +344,15 @@ struct ContentView: View {
             ))
             .toggleStyle(.switch)
             .font(.caption)
+            Toggle("Prompt for detected meetings", isOn: Binding(
+                get: { model.meetingPromptsEnabled },
+                set: { model.setMeetingPromptsEnabled($0) }
+            ))
+                .toggleStyle(.switch)
+                .font(.caption)
+            Text("Meeting detection checks the active window title when Accessibility is allowed. You always choose whether to start recording.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
         }
         .padding(16)
         .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 12))
@@ -362,6 +410,7 @@ struct ContentView: View {
                     model.downloadModel()
                 }
                 .buttonStyle(.borderedProminent)
+                .disabled(model.isDownloadingDiarization)
             }
         }
         .padding(18)
@@ -409,7 +458,7 @@ struct ContentView: View {
                     .buttonStyle(.bordered)
                 }
             }
-            .disabled(!model.modelReady || model.isDownloading
+            .disabled(!model.modelReady || model.isDownloading || model.isDownloadingDiarization || model.isMeetingProcessing
                 || (model.isRecording && !isActive))
         }
         .padding(20)
@@ -425,10 +474,13 @@ struct ContentView: View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 8) {
                 Circle()
-                    .fill(.red)
+                    .fill(model.isMeetingProcessing ? .orange : .red)
                     .frame(width: 8, height: 8)
                 Text(model.activeMode == .dictation ? "Dictating" :
-                     model.activeMode == .file ? "Transcribing file" : "Recording note")
+                     model.activeMode == .file ? "Transcribing file" :
+                     model.activeMode == .meeting
+                        ? (model.isMeetingProcessing ? "Transcribing meeting" : "Recording meeting")
+                        : "Recording note")
                     .font(.headline)
                 Spacer()
                 Text(model.liveDetectedLanguageCode.map(SpeechLanguage.name(forCode:))
@@ -437,7 +489,13 @@ struct ContentView: View {
                     .foregroundStyle(.secondary)
             }
 
-            Text(model.liveText.isEmpty ? "Listening for speech…" : model.liveText)
+            Text(model.liveText.isEmpty
+                 ? (model.activeMode == .meeting
+                    ? (model.isMeetingProcessing
+                       ? "The microphone and computer audio are being transcribed locally."
+                       : "Capturing microphone and computer audio. Stop to make a transcript.")
+                    : "Listening for speech…")
+                 : model.liveText)
                 .foregroundStyle(model.liveText.isEmpty ? .secondary : .primary)
                 .textSelection(.enabled)
                 .frame(maxWidth: .infinity, minHeight: 74, alignment: .topLeading)
@@ -485,8 +543,10 @@ struct ContentView: View {
 
     private var statusBar: some View {
         HStack(spacing: 9) {
-            Image(systemName: model.isRecording ? "waveform" : "checkmark.circle")
-                .foregroundStyle(model.isRecording ? .red : .secondary)
+            Image(systemName: model.isMeetingProcessing ? "ellipsis.circle" :
+                  model.isRecording ? "waveform" : "checkmark.circle")
+                .foregroundStyle(model.isMeetingProcessing ? Color.orange :
+                                 model.isRecording ? Color.red : Color.secondary)
             Text(model.status)
                 .lineLimit(3)
                 .fixedSize(horizontal: false, vertical: true)

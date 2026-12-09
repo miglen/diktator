@@ -1,0 +1,35 @@
+name: Windows speech smoke
+
+on:
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-dotnet@v6.1.0
+        with:
+          dotnet-version: '11.0.x'
+
+      - name: Fetch verified Windows speech SDK
+        shell: bash
+        run: ./windows/scripts/fetch-sdk.sh
+
+      - name: Build smoke harness
+        shell: pwsh
+        run: dotnet publish windows/tests/Diktator.Smoke.csproj -c Release -r win-x64 --self-contained false --output windows/tests/dist
+
+      - name: Run local English, Bulgarian, and speaker test
+        shell: pwsh
+        timeout-minutes: 20
+        run: |
+          Copy-Item windows/vendor/sdk/nemo-speech-0.3.1-windows-x86_64-cpu/bin/*.dll windows/tests/dist/
+          dotnet windows/tests/dist/Diktator.Smoke.dll windows/tests/fixtures/meeting-en-bg.wav

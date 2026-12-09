@@ -94,6 +94,38 @@ final class DiktatorDelegate: NSObject, NSApplicationDelegate {
         if let hotKey { UnregisterEventHotKey(hotKey) }
         if let hotKeyHandler { RemoveEventHandler(hotKeyHandler) }
     }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard let model, model.hasActiveMeeting || model.hasUnsavedMeeting else { return .terminateNow }
+        if model.isWaitingToQuitAfterMeeting { return .terminateLater }
+
+        let alert = NSAlert()
+        alert.messageText = model.hasUnsavedMeeting && !model.hasActiveMeeting
+            ? "Meeting transcript has not been saved"
+            : model.isMeetingProcessing
+            ? "Meeting transcript is still being prepared"
+            : model.isStartingMeeting ? "Meeting capture is starting"
+            : "Meeting audio is still recording"
+        alert.informativeText = "Save the local meeting transcript before quitting, keep Diktator open, or explicitly discard this meeting."
+        alert.addButton(withTitle: model.hasUnsavedMeeting && !model.hasActiveMeeting
+            ? "Retry save and quit" : model.isMeetingProcessing || model.isStartingMeeting
+            ? "Wait and quit" : "Stop, save, and quit")
+        alert.addButton(withTitle: "Keep Diktator open")
+        alert.addButton(withTitle: "Discard and quit")
+        sender.activate(ignoringOtherApps: true)
+        switch alert.runModal() {
+        case .alertFirstButtonReturn:
+            model.finishMeetingForQuit { saved in
+                sender.reply(toApplicationShouldTerminate: saved)
+            }
+            return .terminateLater
+        case .alertThirdButtonReturn:
+            model.discardMeetingForQuit()
+            return .terminateNow
+        default:
+            return .terminateCancel
+        }
+    }
 }
 
 @main
@@ -123,14 +155,22 @@ private struct MenuBarControls: View {
         Button(model.isRecording && model.activeMode == .dictation ? "Stop Dictation" : "Start Dictation") {
             model.toggleDictation()
         }
-        .disabled(!model.modelReady || (model.isRecording && model.activeMode != .dictation))
+        .disabled(!model.modelReady || model.isDownloadingDiarization ||
+                  (model.isRecording && model.activeMode != .dictation))
         Text("Shortcut: \(model.dictationShortcut.displayName)")
             .font(.caption)
 
         Button(model.isRecording && model.activeMode == .note ? "Stop Note" : "Start Note") {
             model.toggleNote()
         }
-        .disabled(!model.modelReady || (model.isRecording && model.activeMode != .note))
+        .disabled(!model.modelReady || model.isDownloadingDiarization ||
+                  (model.isRecording && model.activeMode != .note))
+
+        Button(model.isRecording && model.activeMode == .meeting ? "Stop Meeting" : "Start Meeting Notes") {
+            model.toggleMeeting()
+        }
+        .disabled(!model.modelReady || model.isDownloadingDiarization || model.isMeetingProcessing ||
+                  (model.isRecording && model.activeMode != .meeting))
 
         Divider()
         Button("Show Transcripts") {

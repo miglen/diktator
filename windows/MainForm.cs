@@ -18,10 +18,14 @@ internal sealed class MainForm : Form
     private readonly SpeechEngine _engine = new();
     private readonly HistoryStore _historyStore = new();
     private readonly ShortcutSettingsStore _shortcutSettings = new();
+    private readonly MeetingPromptSettingsStore _meetingPromptSettings = new();
     private readonly ModelDownloader _downloader = new();
     private readonly List<TranscriptItem> _history = [];
     private readonly ConcurrentQueue<SpeechResult> _pendingResults = new();
     private readonly List<string> _sessionFinals = [];
+    private readonly ConcurrentQueue<(string Source, SpeechResult Result)> _pendingMeetingResults = new();
+    private readonly List<(DateTimeOffset At, string Source, string Text)> _meetingLines = [];
+    private readonly HashSet<string> _meetingLanguages = [];
 
     private readonly ComboBox _modelPicker = new();
     private readonly Label _modelState = new();
@@ -29,7 +33,11 @@ internal sealed class MainForm : Form
     private readonly Label _shortcut = new();
     private readonly Button _shortcutSettingsButton = new();
     private readonly Button _downloadButton = new();
+    private readonly Button _speakerDownloadButton = new();
+    private readonly Button _retryMeetingSaveButton = new();
+    private readonly Button _copyMeetingNotesButton = new();
     private readonly Button _noteButton = new();
+    private readonly Button _meetingButton = new();
     private readonly Button _dictateButton = new();
     private readonly Button _fileButton = new();
     private readonly Button _stopButton = new();
@@ -41,15 +49,26 @@ internal sealed class MainForm : Form
     private readonly Label _detailMeta = new();
     private readonly Button _copyButton = new();
     private readonly Button _deleteButton = new();
+    private readonly CheckBox _meetingPrompts = new();
+    private readonly System.Windows.Forms.Timer _meetingTimer = new();
+    private readonly HashSet<string> _seenMeetingWindows = [];
     private readonly bool _startHidden;
     private NotifyIcon? _trayIcon;
     private ContextMenuStrip? _trayMenu;
     private Icon? _trayImage;
 
     private MicrophoneSession? _session;
+    private MicrophoneSession? _meetingMic;
+    private MicrophoneSession? _meetingSystem;
+    private SpeechEngine? _meetingRemoteEngine;
+    private MeetingPromptForm? _meetingPrompt;
     private CancellationTokenSource? _downloadCancellation;
+    private ModelSpec? _activeDownloadModel;
+    private TranscriptItem? _unsavedMeeting;
+    private string? _lastSaveError;
     private CancellationTokenSource? _fileCancellation;
     private bool _stoppingSession;
+    private bool _stoppingMeeting;
     private bool _fileBusy;
     private bool _hotkeyRegistered;
     private bool _editingShortcut;
@@ -61,6 +80,8 @@ internal sealed class MainForm : Form
     private string _sessionLanguage = "Automatic · not reported";
     private string _partial = "";
     private string _sessionSource = "Voice note";
+    private string _meetingSource = "Meeting";
+    private SpeechModel _meetingModel = SpeechModel.Nemotron;
 
     private ModelSpec SelectedModel => (ModelSpec?)_modelPicker.SelectedItem ?? ModelCatalog.Nemotron;
 
@@ -68,6 +89,7 @@ internal sealed class MainForm : Form
     {
         _startHidden = startHidden;
         _hotkey = _shortcutSettings.Load();
+        _meetingPrompts.Checked = _meetingPromptSettings.Load();
         Text = "Diktator";
         MinimumSize = new Size(920, 680);
         Size = new Size(1120, 780);
@@ -78,6 +100,9 @@ internal sealed class MainForm : Form
 
         BuildInterface();
         ConfigureTray();
+        _meetingTimer.Interval = 5000;
+        _meetingTimer.Tick += (_, _) => CheckForMeetings();
+        Shown += (_, _) => _meetingTimer.Start();
         if (_startHidden) Shown += (_, _) => Hide();
         string? historyError = null;
         try { _history.AddRange(_historyStore.Load()); }
@@ -101,7 +126,7 @@ internal sealed class MainForm : Form
             RowCount = 3
         };
         page.RowStyles.Add(new RowStyle(SizeType.Absolute, 72));
-        page.RowStyles.Add(new RowStyle(SizeType.Absolute, 226));
+        page.RowStyles.Add(new RowStyle(SizeType.Absolute, 258));
         page.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
         Controls.Add(page);
 
@@ -121,10 +146,11 @@ internal sealed class MainForm : Form
 
         TableLayoutPanel controlCard = Card();
         controlCard.Padding = new Padding(17, 12, 17, 12);
-        controlCard.RowCount = 4;
+        controlCard.RowCount = 5;
         controlCard.RowStyles.Add(new RowStyle(SizeType.Absolute, 44));
         controlCard.RowStyles.Add(new RowStyle(SizeType.Absolute, 52));
         controlCard.RowStyles.Add(new RowStyle(SizeType.Absolute, 48));
+        controlCard.RowStyles.Add(new RowStyle(SizeType.Absolute, 30));
         controlCard.RowStyles.Add(new RowStyle(SizeType.Absolute, 18));
         page.Controls.Add(controlCard, 0, 1);
 
@@ -149,6 +175,8 @@ internal sealed class MainForm : Form
         FlowLayoutPanel actionRow = Row();
         _noteButton.Text = "●  Record note";
         _noteButton.Click += (_, _) => StartRecording(false);
+        _meetingButton.Text = "◉  Meeting notes";
+        _meetingButton.Click += (_, _) => ShowMeetingPrompt(new MeetingCandidate(0, "Meeting", "Meeting"));
         _dictateButton.Text = "⌨  Dictate";
         _dictateButton.Click += (_, _) => StartRecording(true);
         _fileButton.Text = "↑  Transcribe file";
@@ -157,9 +185,10 @@ internal sealed class MainForm : Form
         _stopButton.Click += async (_, _) =>
         {
             if (_fileBusy) _fileCancellation?.Cancel();
+            else if (_meetingMic is not null) await StopMeetingAsync();
             else await StopRecordingAsync();
         };
-        foreach (Button button in new[] { _noteButton, _dictateButton, _fileButton, _stopButton })
+        foreach (Button button in new[] { _noteButton, _meetingButton, _dictateButton, _fileButton, _stopButton })
         {
             button.Height = 36;
             button.Margin = new Padding(0, 4, 10, 0);
@@ -186,11 +215,41 @@ internal sealed class MainForm : Form
         statusRow.Controls.AddRange([_status, _shortcut, _shortcutSettingsButton]);
         controlCard.Controls.Add(statusRow, 0, 2);
 
+        FlowLayoutPanel meetingOptions = Row();
+        _meetingPrompts.Text = "Suggest notes when a meeting window appears";
+        _meetingPrompts.AutoSize = true;
+        _meetingPrompts.Margin = new Padding(0, 5, 15, 0);
+        _meetingPrompts.CheckedChanged += (_, _) =>
+        {
+            try { _meetingPromptSettings.Save(_meetingPrompts.Checked); }
+            catch (Exception error) { SetStatus($"Could not save meeting prompt setting: {error.Message}", true); }
+            if (!_meetingPrompts.Checked) { _meetingPrompt?.Close(); _seenMeetingWindows.Clear(); }
+        };
+        _speakerDownloadButton.Text = "Download speaker model · 107 MB";
+        _speakerDownloadButton.Height = 27;
+        _speakerDownloadButton.Margin = new Padding(0);
+        _speakerDownloadButton.Click += async (_, _) => await DownloadModelAsync(ModelCatalog.Diarization);
+        StyleButton(_speakerDownloadButton, false);
+        _retryMeetingSaveButton.Text = "Retry save";
+        _retryMeetingSaveButton.Height = 27;
+        _retryMeetingSaveButton.Margin = new Padding(12, 0, 0, 0);
+        _retryMeetingSaveButton.Click += (_, _) => RetryMeetingSave();
+        StyleButton(_retryMeetingSaveButton, false);
+        _copyMeetingNotesButton.Text = "Copy notes";
+        _copyMeetingNotesButton.Height = 27;
+        _copyMeetingNotesButton.Margin = new Padding(8, 0, 0, 0);
+        _copyMeetingNotesButton.Click += (_, _) => CopyUnsavedMeeting();
+        StyleButton(_copyMeetingNotesButton, false);
+        meetingOptions.Controls.AddRange([
+            _meetingPrompts, _speakerDownloadButton, _retryMeetingSaveButton, _copyMeetingNotesButton
+        ]);
+        controlCard.Controls.Add(meetingOptions, 0, 3);
+
         _progress.Dock = DockStyle.Fill;
         _progress.Style = ProgressBarStyle.Continuous;
         _progress.Visible = false;
         _progress.Margin = new Padding(0, 8, 0, 0);
-        controlCard.Controls.Add(_progress, 0, 3);
+        controlCard.Controls.Add(_progress, 0, 4);
 
         SplitContainer split = new()
         {
@@ -366,37 +425,56 @@ internal sealed class MainForm : Form
         ModelSpec model = SelectedModel;
         _modelState.Text = model.IsInstalled ? "●  Installed" : $"○  {model.Bytes / 1_000_000} MB";
         _modelState.ForeColor = model.IsInstalled ? Color.FromArgb(31, 137, 92) : Muted;
-        _downloadButton.Visible = !model.IsInstalled || _downloadCancellation is not null;
-        _downloadButton.Text = _downloadCancellation is null ? "Download model" : "Cancel download";
-        if (updateStatus && _session is null && !_fileBusy && _downloadCancellation is null)
+        _downloadButton.Visible = !model.IsInstalled ||
+            (_downloadCancellation is not null && _activeDownloadModel == model);
+        _downloadButton.Text = _downloadCancellation is not null && _activeDownloadModel == model
+            ? "Cancel download" : "Download model";
+        _speakerDownloadButton.Text = ModelCatalog.Diarization.IsInstalled ? "Speaker labels ready" :
+            _downloadCancellation is not null && _activeDownloadModel == ModelCatalog.Diarization
+                ? "Cancel speaker download" : "Download speaker model · 107 MB";
+        if (updateStatus && _session is null && _meetingMic is null && _unsavedMeeting is null &&
+            !_fileBusy && _downloadCancellation is null)
             SetStatus(model.IsInstalled ? "Ready · automatic language detection" : "Download this model once to use it offline.");
         RefreshButtons();
     }
 
     private void RefreshButtons()
     {
-        bool busy = _session is not null || _fileBusy || _downloadCancellation is not null;
+        bool busy = _session is not null || _meetingMic is not null || _unsavedMeeting is not null ||
+                    _fileBusy || _downloadCancellation is not null;
         bool ready = SelectedModel.IsInstalled;
         _modelPicker.Enabled = !busy;
+        _downloadButton.Enabled = _session is null && _meetingMic is null && _unsavedMeeting is null && !_fileBusy &&
+            (_downloadCancellation is null || _activeDownloadModel == SelectedModel);
         _noteButton.Enabled = !busy && ready;
+        _meetingButton.Enabled = !busy;
+        _speakerDownloadButton.Enabled = !ModelCatalog.Diarization.IsInstalled &&
+            (_downloadCancellation is null || _activeDownloadModel == ModelCatalog.Diarization) &&
+            _session is null && _meetingMic is null && _unsavedMeeting is null && !_fileBusy;
+        _retryMeetingSaveButton.Visible = _unsavedMeeting is not null;
+        _copyMeetingNotesButton.Visible = _unsavedMeeting is not null;
         _dictateButton.Enabled = !busy && ready;
         _fileButton.Enabled = !busy && ready;
         _shortcutSettingsButton.Enabled = !busy;
-        _stopButton.Enabled = (_session is not null && !_stoppingSession) || _fileBusy;
+        _stopButton.Enabled = (_session is not null && !_stoppingSession) ||
+                              (_meetingMic is not null && !_stoppingMeeting) || _fileBusy;
         _stopButton.Text = _fileBusy ? "■  Cancel file" : "■  Stop";
         _copyButton.Enabled = _historyList.SelectedItem is HistoryRow;
         _deleteButton.Enabled = _historyList.SelectedItem is HistoryRow;
     }
 
-    private async Task DownloadModelAsync()
+    private Task DownloadModelAsync() => DownloadModelAsync(SelectedModel);
+
+    private async Task DownloadModelAsync(ModelSpec model)
     {
+        if (_session is not null || _meetingMic is not null || _unsavedMeeting is not null || _fileBusy) return;
         if (_downloadCancellation is not null)
         {
-            _downloadCancellation.Cancel();
+            if (_activeDownloadModel == model) _downloadCancellation.Cancel();
             return;
         }
-        ModelSpec model = SelectedModel;
         _downloadCancellation = new CancellationTokenSource();
+        _activeDownloadModel = model;
         CancellationToken token = _downloadCancellation.Token;
         _progress.Value = 0;
         _progress.Visible = true;
@@ -419,14 +497,215 @@ internal sealed class MainForm : Form
         {
             _downloadCancellation.Dispose();
             _downloadCancellation = null;
+            _activeDownloadModel = null;
             _progress.Visible = false;
             RefreshModelState(updateStatus: false);
         }
     }
 
+    private void CheckForMeetings()
+    {
+        if (!_meetingPrompts.Checked) return;
+        IReadOnlyList<MeetingCandidate> candidates;
+        try { candidates = MeetingDetector.FindCandidates(); }
+        catch { return; }
+        _seenMeetingWindows.IntersectWith(candidates.Select(MeetingKey));
+        if (_meetingPrompt is not null || _session is not null || _meetingMic is not null ||
+            _unsavedMeeting is not null ||
+            _fileBusy || _downloadCancellation is not null) return;
+        MeetingCandidate? first = candidates.FirstOrDefault(candidate => !_seenMeetingWindows.Contains(MeetingKey(candidate)));
+        if (first is null) return;
+        foreach (MeetingCandidate candidate in candidates) _seenMeetingWindows.Add(MeetingKey(candidate));
+        ShowMeetingPrompt(first);
+    }
+
+    private static string MeetingKey(MeetingCandidate candidate) =>
+        $"{candidate.Window}:{candidate.Title.Trim().ToLowerInvariant()}";
+
+    private void ShowMeetingPrompt(MeetingCandidate candidate)
+    {
+        if (_meetingPrompt is not null)
+        {
+            _meetingPrompt.Activate();
+            return;
+        }
+        if (_session is not null || _meetingMic is not null || _unsavedMeeting is not null ||
+            _fileBusy || _downloadCancellation is not null) return;
+        MeetingPromptForm prompt = new(candidate, SelectedModel.IsInstalled);
+        _meetingPrompt = prompt;
+        prompt.FormClosed += (_, _) => { if (_meetingPrompt == prompt) _meetingPrompt = null; };
+        prompt.StartRequested += () =>
+        {
+            if (!SelectedModel.IsInstalled)
+            {
+                ShowWindow();
+                RefreshModelState();
+                return;
+            }
+            StartMeetingNotes(candidate.App);
+        };
+        prompt.Show();
+        prompt.Activate();
+    }
+
+    private void StartMeetingNotes(string app)
+    {
+        if (_session is not null || _meetingMic is not null || _unsavedMeeting is not null ||
+            _fileBusy || _downloadCancellation is not null) return;
+        ModelSpec model = SelectedModel;
+        if (!model.IsInstalled) { ShowWindow(); RefreshModelState(); return; }
+        _meetingLines.Clear();
+        while (_pendingMeetingResults.TryDequeue(out _)) { }
+        _meetingLanguages.Clear();
+        _meetingModel = model.Kind;
+        _meetingSource = app == "Meeting" ? "Meeting" : $"Meeting · {app}";
+        _liveText.Clear();
+        MicrophoneSession? mic = null;
+        MicrophoneSession? system = null;
+        SpeechEngine? remoteEngine = null;
+        try
+        {
+            remoteEngine = new SpeechEngine();
+            mic = new MicrophoneSession(_engine, model, result => OnMeetingResult("You", result),
+                useStreaming: false);
+            system = new MicrophoneSession(remoteEngine, model,
+                result => OnMeetingResult("Computer audio", result), loopback: true,
+                useStreaming: model.Streams, speakerTags: ModelCatalog.Diarization.IsInstalled);
+            _meetingMic = mic;
+            _meetingSystem = system;
+            _meetingRemoteEngine = remoteEngine;
+            mic.Start();
+            system.Start();
+            _ = ObserveMeetingSourceAsync(mic);
+            _ = ObserveMeetingSourceAsync(system);
+            SetStatus("Meeting notes · microphone and computer audio · press Stop to save");
+        }
+        catch (Exception error)
+        {
+            _meetingMic = mic;
+            _meetingSystem = system;
+            _meetingRemoteEngine = remoteEngine;
+            _stoppingMeeting = true;
+            _ = CleanUpFailedMeetingStartAsync(mic, system, remoteEngine, error);
+        }
+        RefreshButtons();
+    }
+
+    private async Task CleanUpFailedMeetingStartAsync(MicrophoneSession? mic,
+        MicrophoneSession? system, SpeechEngine? remoteEngine, Exception originalError)
+    {
+        try
+        {
+            if (mic is not null) { try { await mic.DisposeAsync(); } catch { } }
+            if (system is not null) { try { await system.DisposeAsync(); } catch { } }
+        }
+        finally
+        {
+            remoteEngine?.Dispose();
+            _meetingMic = null;
+            _meetingSystem = null;
+            _meetingRemoteEngine = null;
+            _stoppingMeeting = false;
+            SetStatus($"Could not start meeting notes: {originalError.Message}", true);
+            RefreshButtons();
+        }
+    }
+
+    private async Task ObserveMeetingSourceAsync(MicrophoneSession session)
+    {
+        Exception? failure = null;
+        try { await session.Completion; }
+        catch (Exception error) { failure = error; }
+        if (!IsDisposed && IsHandleCreated)
+            BeginInvoke(() =>
+            {
+                if (_meetingMic is not null && !_stoppingMeeting) _ = StopMeetingAsync(failure);
+            });
+    }
+
+    private void OnMeetingResult(string source, SpeechResult result)
+    {
+        if (!result.Final) return;
+        _pendingMeetingResults.Enqueue((source, result));
+        if (!IsDisposed && IsHandleCreated) BeginInvoke(DrainMeetingResults);
+    }
+
+    private void DrainMeetingResults()
+    {
+        while (_pendingMeetingResults.TryDequeue(out var entry))
+        {
+            SpeechResult result = entry.Result;
+            if (!string.IsNullOrWhiteSpace(result.Language) && result.Language != "Automatic · not reported")
+                _meetingLanguages.Add(result.Language);
+            if (!result.Final || string.IsNullOrWhiteSpace(result.Text)) continue;
+            DateTimeOffset at = DateTimeOffset.Now;
+            if (entry.Source == "Computer audio" && result.SpeakerTurns is { Count: > 0 })
+            {
+                foreach (SpeakerTurn turn in result.SpeakerTurns)
+                {
+                    string source = turn.Speaker > 0
+                        ? _meetingModel == SpeechModel.Nemotron
+                            ? $"Computer audio · Speaker {turn.Speaker}"
+                            : $"Computer audio · Speaker {turn.Speaker} (segment)"
+                        : "Computer audio";
+                    if (!string.IsNullOrWhiteSpace(turn.Text))
+                        _meetingLines.Add((at, source, turn.Text.Trim()));
+                }
+            }
+            else _meetingLines.Add((at, entry.Source, result.Text.Trim()));
+        }
+        _liveText.Text = FormatMeetingLines();
+        _liveText.SelectionStart = _liveText.TextLength;
+        _liveText.ScrollToCaret();
+    }
+
+    private string FormatMeetingLines() => string.Join(Environment.NewLine,
+        _meetingLines.OrderBy(line => line.At).Select(line =>
+            $"[{line.At.LocalDateTime:HH:mm:ss}] {line.Source}: {line.Text}"));
+
+    private async Task StopMeetingAsync(Exception? failure = null)
+    {
+        if (_meetingMic is null || _meetingSystem is null || _stoppingMeeting) return;
+        MicrophoneSession mic = _meetingMic;
+        MicrophoneSession system = _meetingSystem;
+        _stoppingMeeting = true;
+        RefreshButtons();
+        SetStatus("Finishing meeting transcription…");
+        try { await Task.WhenAll(mic.DisposeAsync().AsTask(), system.DisposeAsync().AsTask()); }
+        catch (Exception error) { failure ??= error; }
+        DrainMeetingResults();
+        _meetingRemoteEngine?.Dispose();
+        _meetingRemoteEngine = null;
+        _meetingMic = null;
+        _meetingSystem = null;
+        _stoppingMeeting = false;
+        string text = FormatMeetingLines();
+        string language = _meetingLanguages.Count > 1 ? "Mixed languages" :
+            _meetingLanguages.FirstOrDefault() ?? "Automatic · not reported";
+        TranscriptItem? item = text.Length == 0 ? null : new TranscriptItem(
+            Guid.NewGuid(), DateTimeOffset.Now, _meetingModel, language, _meetingSource, text);
+        bool saved = item is null || SaveTranscript(item);
+        if (!saved && item is not null)
+        {
+            _unsavedMeeting = item;
+            _liveText.Text = item.Text;
+            ShowWindow();
+            SetStatus("Meeting notes not saved. Retry save or Copy notes.", true);
+            MessageBox.Show(this,
+                $"Meeting notes could not be saved: {_lastSaveError}\n\nThe transcript is still visible. Retry save or Copy notes before quitting.",
+                "Diktator · unsaved meeting notes", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
+        else if (failure is not null) SetStatus($"Meeting notes stopped: {failure.Message}", true);
+        else if (!system.HasCapturedAudio)
+            SetStatus("No computer audio was captured. Check the meeting app's output device. Any recognized notes were kept.", true);
+        else SetStatus(text.Length != 0 ? "Meeting notes saved on this computer." : "No speech was detected.");
+        RefreshButtons();
+    }
+
     private void StartRecording(bool dictate)
     {
-        if (_session is not null || _fileBusy || _downloadCancellation is not null) return;
+        if (_session is not null || _meetingMic is not null || _unsavedMeeting is not null ||
+            _fileBusy || _downloadCancellation is not null) return;
         ModelSpec model = SelectedModel;
         if (!model.IsInstalled) { RefreshModelState(); return; }
         _dictation = dictate;
@@ -535,7 +814,8 @@ internal sealed class MainForm : Form
 
     private async Task TranscribeFileAsync()
     {
-        if (_session is not null || _fileBusy || _downloadCancellation is not null) return;
+        if (_session is not null || _meetingMic is not null || _unsavedMeeting is not null ||
+            _fileBusy || _downloadCancellation is not null) return;
         using OpenFileDialog picker = new()
         {
             Title = "Choose audio to transcribe",
@@ -583,17 +863,48 @@ internal sealed class MainForm : Form
 
     private bool SaveTranscript(string text, string language, string source, SpeechModel model)
     {
-        TranscriptItem item = new(Guid.NewGuid(), DateTimeOffset.Now, model, language, source, text);
+        return SaveTranscript(new TranscriptItem(Guid.NewGuid(), DateTimeOffset.Now, model, language, source, text));
+    }
+
+    private bool SaveTranscript(TranscriptItem item)
+    {
+        _lastSaveError = null;
         _history.Insert(0, item);
         try { _historyStore.Save(_history); }
         catch (Exception error)
         {
             _history.Remove(item);
+            _lastSaveError = error.Message;
             SetStatus($"Could not save transcript: {error.Message}", true);
             return false;
         }
         RefreshHistory(item.Id);
         return true;
+    }
+
+    private bool RetryMeetingSave()
+    {
+        if (_unsavedMeeting is not TranscriptItem item) return true;
+        if (!SaveTranscript(item))
+        {
+            SetStatus("Meeting notes not saved. Retry save or Copy notes.", true);
+            return false;
+        }
+        _unsavedMeeting = null;
+        SetStatus("Meeting notes saved on this computer.");
+        RefreshButtons();
+        return true;
+    }
+
+    private void CopyUnsavedMeeting()
+    {
+        if (_unsavedMeeting is not TranscriptItem item) return;
+        try
+        {
+            Clipboard.SetText(item.Text);
+            SetStatus("Unsaved meeting notes copied. Retry save to add them to history.");
+        }
+        catch (Exception error) { SetStatus($"Could not copy meeting notes: {error.Message}", true); }
     }
 
     private void RefreshHistory(Guid? selectId = null)
@@ -673,7 +984,8 @@ internal sealed class MainForm : Form
 
     private void ConfigureShortcut()
     {
-        if (_session is not null || _fileBusy || _downloadCancellation is not null) return;
+        if (_session is not null || _meetingMic is not null || _unsavedMeeting is not null ||
+            _fileBusy || _downloadCancellation is not null) return;
         HotkeyChord previous = _hotkey;
         bool previousSignIn;
         try { previousSignIn = LaunchAtSignIn.IsEnabled(); }
@@ -749,6 +1061,8 @@ internal sealed class MainForm : Form
         if (message.Msg == WmHotkey && message.WParam == HotkeyId)
         {
             if (_editingShortcut) return;
+            if (_unsavedMeeting is not null) { ShowWindow(); SetStatus("Save or copy the unsaved meeting notes first.", true); return; }
+            if (_meetingMic is not null) return;
             if (_session is not null) _ = StopRecordingAsync();
             else
             {
@@ -783,6 +1097,32 @@ internal sealed class MainForm : Form
 
     protected override void OnFormClosing(FormClosingEventArgs e)
     {
+        if (_unsavedMeeting is not null)
+        {
+            if (!_quitRequested && e.CloseReason == CloseReason.UserClosing)
+            {
+                e.Cancel = true;
+                ShowWindow();
+                SetStatus("Meeting notes not saved. Retry save or Copy notes before closing.", true);
+                return;
+            }
+            if (!RetryMeetingSave())
+            {
+                DialogResult discard = MessageBox.Show(this,
+                    "Meeting notes could not be saved and will be lost if Diktator quits.\n\n" +
+                    "Choose No to keep the notes open, then Retry save or Copy notes. Quit and discard them?",
+                    "Diktator · unsaved meeting notes", MessageBoxButtons.YesNo,
+                    MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2);
+                if (discard != DialogResult.Yes)
+                {
+                    e.Cancel = true;
+                    _quitRequested = false;
+                    ShowWindow();
+                    SetStatus("Meeting notes not saved. Retry save or Copy notes.", true);
+                    return;
+                }
+            }
+        }
         if (!_quitRequested && e.CloseReason == CloseReason.UserClosing)
         {
             e.Cancel = true;
@@ -790,7 +1130,7 @@ internal sealed class MainForm : Form
             return;
         }
         if (e.CloseReason != CloseReason.WindowsShutDown &&
-            (_session is not null || _downloadCancellation is not null || _fileBusy))
+            (_session is not null || _meetingMic is not null || _downloadCancellation is not null || _fileBusy))
         {
             e.Cancel = true;
             _quitRequested = false;
@@ -805,6 +1145,9 @@ internal sealed class MainForm : Form
     {
         if (disposing)
         {
+            _meetingTimer.Stop();
+            _meetingTimer.Dispose();
+            _meetingPrompt?.Close();
             _downloadCancellation?.Cancel();
             _fileCancellation?.Cancel();
             _engine.Dispose();

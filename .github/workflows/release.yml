@@ -42,9 +42,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           cat > releases/NOTES.md <<'EOF'
-          Download the ZIP for your operating system and follow the README. Diktator downloads a speech model only when you choose one; transcription then runs locally.
+          Download the ZIP for your operating system and follow the README. Diktator supports opt-in meeting notes with microphone and computer-audio capture, automatic meeting suggestions, and optional numbered speaker labels. Diktator downloads a speech model only when you choose one; transcription then runs locally.
 
-          Изтеглете ZIP файла за вашата операционна система и следвайте инструкциите в README. Diktator изтегля модел само когато го изберете; след това транскрибирането работи локално.
+          Изтеглете ZIP файла за вашата операционна система и следвайте инструкциите в README. Diktator поддържа бележки от срещи с микрофон и звук от компютъра, предложения при открита среща и незадължителни номера на говорителите. Diktator изтегля модел само когато го изберете; след това транскрибирането работи локално.
           EOF
           assets=(
             releases/Diktator-macOS-arm64.zip
@@ -54,7 +54,10 @@ jobs:
           if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$GITHUB_REF_NAME" "${assets[@]}" --clobber --repo "$GITHUB_REPOSITORY"
           else
+            release_flags=()
+            if [[ "$GITHUB_REF_NAME" == *-* ]]; then release_flags+=(--prerelease); fi
             gh release create "$GITHUB_REF_NAME" "${assets[@]}" \
+              "${release_flags[@]}" \
               --verify-tag \
               --title "Diktator $GITHUB_REF_NAME" \
               --notes-file releases/NOTES.md \

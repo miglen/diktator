@@ -126,23 +126,39 @@ internal sealed class UtteranceSegmenter
 
 internal sealed class MicrophoneSession : IAsyncDisposable
 {
-    private readonly WasapiCapture _capture = new();
+    private readonly WasapiCapture _capture;
     private readonly SpeechEngine _engine;
     private readonly ModelSpec _model;
     private readonly Action<SpeechResult> _onResult;
+    private readonly bool _useStreaming;
+    private readonly bool _loopback;
+    private readonly bool _speakerTags;
+    private readonly int _loopbackSampleRate;
     private readonly Channel<AudioChunk> _chunks = Channel.CreateBounded<AudioChunk>(
-        new BoundedChannelOptions(600) { SingleReader = true, SingleWriter = true, FullMode = BoundedChannelFullMode.Wait });
+        new BoundedChannelOptions(600) { SingleReader = true, SingleWriter = false, FullMode = BoundedChannelFullMode.Wait });
     private readonly TaskCompletionSource _recordingStopped = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly Task _worker;
-    private bool _stopping;
+    private System.Threading.Timer? _silenceTimer;
+    private long _lastAudioTick;
+    private int _silencePackets;
+    private int _capturedAudioPackets;
+    private volatile bool _stopping;
+    private bool _started;
 
     public Task Completion => _worker;
+    public bool HasCapturedAudio => Volatile.Read(ref _capturedAudioPackets) != 0;
 
-    public MicrophoneSession(SpeechEngine engine, ModelSpec model, Action<SpeechResult> onResult)
+    public MicrophoneSession(SpeechEngine engine, ModelSpec model, Action<SpeechResult> onResult,
+        bool loopback = false, bool useStreaming = true, bool speakerTags = false)
     {
         _engine = engine;
         _model = model;
         _onResult = onResult;
+        _loopback = loopback;
+        _useStreaming = useStreaming && model.Streams;
+        _speakerTags = speakerTags;
+        _capture = loopback ? new WasapiLoopbackCapture() : new WasapiCapture();
+        _loopbackSampleRate = _capture.WaveFormat.SampleRate;
         _capture.DataAvailable += OnDataAvailable;
         _capture.RecordingStopped += OnRecordingStopped;
         _worker = Task.Run(ProcessAsync);
@@ -157,7 +173,18 @@ internal sealed class MicrophoneSession : IAsyncDisposable
 
     public void Start()
     {
-        try { _capture.StartRecording(); }
+        try
+        {
+            _capture.StartRecording();
+            _started = true;
+            if (_loopback)
+            {
+                Interlocked.Exchange(ref _lastAudioTick, Environment.TickCount64);
+                // Loopback emits no packet during silence. Feed one second of quiet so a
+                // spoken segment can finish and appear while the meeting is still running.
+                _silenceTimer = new System.Threading.Timer(AddLoopbackSilence, null, 100, 100);
+            }
+        }
         catch
         {
             _stopping = true;
@@ -173,6 +200,12 @@ internal sealed class MicrophoneSession : IAsyncDisposable
         if (_stopping) return;
         try
         {
+            if (_loopback)
+            {
+                if (args.BytesRecorded > 0) Interlocked.Exchange(ref _capturedAudioPackets, 1);
+                Interlocked.Exchange(ref _lastAudioTick, Environment.TickCount64);
+                Interlocked.Exchange(ref _silencePackets, 0);
+            }
             if (!_chunks.Writer.TryWrite(AudioSamples.FromCapture(args.Buffer, args.BytesRecorded, _capture.WaveFormat)))
                 throw new InvalidOperationException("Audio is arriving faster than local transcription can process it. Try a shorter note or file.");
         }
@@ -184,6 +217,14 @@ internal sealed class MicrophoneSession : IAsyncDisposable
         }
     }
 
+    private void AddLoopbackSilence(object? _)
+    {
+        if (_stopping || Environment.TickCount64 - Interlocked.Read(ref _lastAudioTick) < 150) return;
+        if (Interlocked.Increment(ref _silencePackets) > 10) return;
+        _chunks.Writer.TryWrite(new AudioChunk(
+            new float[Math.Max(1, _loopbackSampleRate / 10)], _loopbackSampleRate));
+    }
+
     private void OnRecordingStopped(object? sender, StoppedEventArgs args)
     {
         _chunks.Writer.TryComplete(args.Exception);
@@ -192,9 +233,9 @@ internal sealed class MicrophoneSession : IAsyncDisposable
 
     private async Task ProcessAsync()
     {
-        if (_model.Streams)
+        if (_useStreaming)
         {
-            using SpeechEngine.StreamSession stream = _engine.StartStream(_model);
+            using SpeechEngine.StreamSession stream = _engine.StartStream(_model, _speakerTags);
             await foreach (AudioChunk chunk in _chunks.Reader.ReadAllAsync())
                 foreach (SpeechResult result in stream.Push(chunk.Samples, chunk.SampleRate)) _onResult(result);
             foreach (SpeechResult result in stream.Finish()) _onResult(result);
@@ -207,10 +248,10 @@ internal sealed class MicrophoneSession : IAsyncDisposable
             {
                 rate = chunk.SampleRate;
                 foreach (float[] utterance in segmenter.Process(chunk))
-                    _onResult(_engine.Recognize(_model, utterance, rate));
+                    _onResult(_engine.Recognize(_model, utterance, rate, _speakerTags));
             }
             float[]? tail = segmenter.Finish();
-            if (tail is not null) _onResult(_engine.Recognize(_model, tail, rate));
+            if (tail is not null) _onResult(_engine.Recognize(_model, tail, rate, _speakerTags));
         }
     }
 
@@ -219,11 +260,17 @@ internal sealed class MicrophoneSession : IAsyncDisposable
         if (!_stopping)
         {
             _stopping = true;
-            _capture.StopRecording();
+            _silenceTimer?.Dispose();
+            _silenceTimer = null;
+            if (_started) _capture.StopRecording();
+            else _recordingStopped.TrySetResult();
         }
-        await _recordingStopped.Task.WaitAsync(TimeSpan.FromSeconds(3));
-        _chunks.Writer.TryComplete();
+        bool timedOut = false;
+        try { await _recordingStopped.Task.WaitAsync(TimeSpan.FromSeconds(3)); }
+        catch (TimeoutException) { timedOut = true; }
+        finally { _chunks.Writer.TryComplete(); }
         await _worker;
+        if (timedOut) throw new TimeoutException("The audio device did not confirm that capture stopped.");
     }
 
     public async ValueTask DisposeAsync()

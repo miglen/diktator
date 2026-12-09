@@ -1,0 +1,11 @@
+meeting-en-bg.wav combines these two Nabu Casa Voice Datasets samples:
+https://github.com/NabuCasa/voice-datasets/raw/master/en_US/joe/0000000001.mp3
+https://github.com/NabuCasa/voice-datasets/raw/master/bg_BG/dimitar/0000000001.mp3
+
+Nabu Casa licenses the datasets under CC0 1.0 (public domain) and requests a
+repository citation:
+https://github.com/OHF-Voice/voice-datasets/blob/master/README.md
+https://creativecommons.org/publicdomain/zero/1.0/
+
+The WAV is mono 16 kHz PCM, ordered English, Bulgarian, English with a
+half-second silence between clips. No meeting or user recording is included.
