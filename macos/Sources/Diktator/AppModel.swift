@@ -382,7 +382,7 @@ final class AppModel: ObservableObject {
                 captureID = nil
                 isRecording = false
                 activeMode = nil
-                status = "Meeting capture could not start: \(error.localizedDescription). Allow Diktator under System Settings → Privacy & Security → Screen Recording or Screen & System Audio Recording, then reopen it if asked."
+                status = "Meeting capture could not start: \(error.localizedDescription). Allow this Diktator.app under System Settings → Privacy & Security → Screen & System Audio Recording. If already on, remove the old Diktator entry, add this app, then reopen it."
                 if let completion = meetingQuitCompletion {
                     meetingQuitCompletion = nil
                     completion(false)
